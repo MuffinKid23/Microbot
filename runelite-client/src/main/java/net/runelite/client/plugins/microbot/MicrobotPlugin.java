@@ -2,65 +2,69 @@ package net.runelite.client.plugins.microbot;
 
 import ch.qos.logback.classic.LoggerContext;
 import com.google.inject.Provides;
-import java.awt.image.BufferedImage;
-import java.lang.reflect.Field;
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Objects;
-import javax.inject.Provider;
-import javax.inject.Singleton;
 import lombok.extern.slf4j.Slf4j;
-import net.runelite.api.gameval.InventoryID;
 import net.runelite.api.*;
 import net.runelite.api.events.*;
+import net.runelite.api.gameval.InventoryID;
 import net.runelite.client.RuneLiteProperties;
 import net.runelite.client.config.ConfigManager;
-import net.runelite.client.eventbus.Subscribe;
 import net.runelite.client.eventbus.EventBus;
+import net.runelite.client.eventbus.Subscribe;
 import net.runelite.client.events.ClientShutdown;
 import net.runelite.client.events.ConfigChanged;
 import net.runelite.client.events.OverlayMenuClicked;
 import net.runelite.client.events.RuneScapeProfileChanged;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
-import net.runelite.client.plugins.microbot.qualityoflife.scripts.pouch.PouchOverlay;
+import net.runelite.client.plugins.microbot.pouch.PouchOverlay;
 import net.runelite.client.plugins.microbot.ui.MicrobotPluginConfigurationDescriptor;
 import net.runelite.client.plugins.microbot.ui.MicrobotPluginListPanel;
 import net.runelite.client.plugins.microbot.ui.MicrobotTopLevelConfigPanel;
 import net.runelite.client.plugins.microbot.util.bank.Rs2Bank;
+import net.runelite.client.plugins.microbot.util.death.Rs2Death;
 import net.runelite.client.plugins.microbot.util.equipment.Rs2Equipment;
+import net.runelite.client.plugins.microbot.util.huntkit.Rs2HuntKit;
 import net.runelite.client.plugins.microbot.util.inventory.Rs2Gembag;
 import net.runelite.client.plugins.microbot.util.inventory.Rs2Inventory;
+import net.runelite.client.plugins.microbot.util.input.CanvasInputListener;
+import net.runelite.client.plugins.microbot.util.input.InputArbiter;
 import net.runelite.client.plugins.microbot.util.inventory.Rs2RunePouch;
 import net.runelite.client.plugins.microbot.util.overlay.GembagOverlay;
 import net.runelite.client.plugins.microbot.util.player.Rs2Player;
 import net.runelite.client.plugins.microbot.util.reflection.Rs2Reflection;
+import net.runelite.client.plugins.microbot.util.walker.Rs2Walker;
+import net.runelite.client.plugins.microbot.util.leaguetransport.Rs2LeaguesTransport;
+import net.runelite.client.plugins.microbot.util.leaguetransport.SeasonalTransportHandlers;
+import net.runelite.client.plugins.microbot.api.boat.Rs2BoatCache;
 import net.runelite.client.plugins.microbot.util.shop.Rs2Shop;
+import net.runelite.client.plugins.microbot.util.tabs.Rs2Tab;
 import net.runelite.client.plugins.microbot.util.widget.Rs2Widget;
-import net.runelite.client.plugins.microbot.util.cache.Rs2CacheManager;
-import net.runelite.client.plugins.microbot.util.cache.Rs2VarbitCache;
-import net.runelite.client.plugins.microbot.util.cache.Rs2SkillCache;
-import net.runelite.client.plugins.microbot.util.cache.Rs2QuestCache;
-
-import net.runelite.client.plugins.microbot.util.cache.Rs2NpcCache;
-import net.runelite.client.plugins.microbot.util.cache.Rs2GroundItemCache;
-import net.runelite.client.plugins.microbot.util.cache.Rs2ObjectCache;
+import net.runelite.client.plugins.microbot.util.security.LoginManager;
 import net.runelite.client.ui.ClientToolbar;
 import net.runelite.client.ui.NavigationButton;
 import net.runelite.client.ui.overlay.Overlay;
 import net.runelite.client.ui.overlay.OverlayManager;
 import net.runelite.client.ui.overlay.OverlayMenuEntry;
-
-import javax.inject.Inject;
-import javax.swing.*;
-import java.awt.*;
-import java.util.List;
-import java.lang.reflect.InvocationTargetException;
-import java.time.Instant;
 import net.runelite.client.util.ImageUtil;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.inject.Inject;
+import javax.inject.Provider;
+import javax.inject.Singleton;
+import javax.swing.*;
+import java.awt.AWTException;
+import java.awt.Rectangle;
+import java.awt.image.BufferedImage;
+import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.EnumSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
 @PluginDescriptor(
 	name = PluginDescriptor.Default + "Microbot",
 	description = "Microbot",
@@ -72,6 +76,14 @@ import org.slf4j.LoggerFactory;
 @Slf4j
 public class MicrobotPlugin extends Plugin
 {
+	/**
+	 * Max age of {@code lastTransportAttempt} for attributing locked-region chat to a click.
+	 * Canonical value is {@link Rs2LeaguesTransport#LEAGUES_LOCK_CHAT_MAX_ATTEMPT_AGE_MS}; kept here for script compatibility.
+	 *
+	 * @apiNote Treat as stable external API: renames or semantic changes break scripts — note in changelog when modifying.
+	 */
+	public static final long LEAGUES_LOCK_CHAT_MAX_ATTEMPT_AGE_MS = Rs2LeaguesTransport.LEAGUES_LOCK_CHAT_MAX_ATTEMPT_AGE_MS;
+	private EnumSet<WorldType> lastWorldTypeProfile = null;
 
 	@Inject
 	private Provider<MicrobotPluginListPanel> pluginListPanelProvider;
@@ -110,6 +122,9 @@ public class MicrobotPlugin extends Plugin
 	@Inject
 	private EventBus eventBus;
 	private GameChatAppender gameChatAppender;
+
+	@Inject
+	private MicrobotVersionChecker microbotVersionChecker;
 	
 	// Widget change tracking for overlay cache invalidation
 	private volatile boolean widgetLayoutChanged = false;
@@ -124,6 +139,8 @@ public class MicrobotPlugin extends Plugin
 	{
 		log.info("Microbot: {} - {}", RuneLiteProperties.getMicrobotVersion(), RuneLiteProperties.getMicrobotCommit());
 		log.info("JVM: {} {}", System.getProperty("java.vendor"), System.getProperty("java.runtime.version"));
+
+		microbotVersionChecker.checkForUpdate();
 
 		gameChatAppender = new GameChatAppender();
 		gameChatAppender.setName("GAME_CHAT");
@@ -149,6 +166,13 @@ public class MicrobotPlugin extends Plugin
 		);
 
 		Microbot.pauseAllScripts.set(false);
+		InputArbiter.setDisabled(microbotConfig.disableInputYielding());
+		InputArbiter.setMotionThresholdPx(microbotConfig.inputMotionThresholdPx());
+		InputArbiter.setIdleResumeMs(microbotConfig.inputIdleResumeMs());
+		CanvasInputListener.attach();
+		Microbot.enableAutoRunOn = microbotConfig.enableAutoRunOn();
+		Microbot.useStaminaPotsIfNeeded = microbotConfig.useStaminaPotsIfNeeded();
+		Microbot.getBlockingEventManager().start();
 
 		MicrobotPluginListPanel pluginListPanel = pluginListPanelProvider.get();
 		pluginListPanel.addFakePlugin(new MicrobotPluginConfigurationDescriptor(
@@ -175,29 +199,26 @@ public class MicrobotPlugin extends Plugin
 
 		Microbot.getPouchScript().startUp();
 
-		// Initialize the cache system
-		initializeCacheSystem();
+		Rs2Walker.setSeasonalTransportHandlers(SeasonalTransportHandlers.defaultHandlerList());
 
 		if (overlayManager != null)
 		{
 			overlayManager.add(microbotOverlay);
 			overlayManager.add(gembagOverlay);
 			overlayManager.add(pouchOverlay);
-			microbotOverlay.cacheButton.hookMouseListener();
 		}
+
 	}
 
 	protected void shutDown()
 	{
+		CanvasInputListener.detach();
 		overlayManager.remove(microbotOverlay);
 		overlayManager.remove(gembagOverlay);
 		overlayManager.remove(pouchOverlay);
-		microbotOverlay.cacheButton.unhookMouseListener();
 		clientToolbar.removeNavigation(navButton);
 		if (gameChatAppender.isStarted()) gameChatAppender.stop();
-		
-		// Shutdown the cache system
-		shutdownCacheSystem();
+		microbotVersionChecker.shutdown();
 	}
 
 
@@ -210,15 +231,15 @@ public class MicrobotPlugin extends Plugin
 	@Subscribe
 	public void onRuneScapeProfileChanged(RuneScapeProfileChanged event)
 	{
+		Rs2Bank.invalidateBankMirrorCache(null);
+		Rs2Bank.restoreBankMirrorCache();
 		String newProfile = event.getNewProfile();
 		String oldProfile = event.getPreviousProfile();
 		if ((newProfile != null && !newProfile.isEmpty()) &&
 			(oldProfile == null || oldProfile.isEmpty() || !newProfile.equals(oldProfile))
 		)
 		{
-			log.info("\nReceived RuneScape profile change event from '{}' to '{}'", oldProfile, newProfile);			
-			Rs2CacheManager.handleProfileChange(newProfile, oldProfile);
-			return;
+			log.info("\nReceived RuneScape profile change event from '{}' to '{}'", oldProfile, newProfile);
 		}
 		
 	}
@@ -227,11 +248,7 @@ public class MicrobotPlugin extends Plugin
 	public void onItemContainerChanged(ItemContainerChanged event)
 	{
 		Microbot.getPouchScript().onItemContainerChanged(event);
-		if (event.getContainerId() == InventoryID.BANK)
-		{
-			Rs2Bank.updateLocalBank(event);
-		}
-		else if (event.getContainerId() == InventoryID.INV)
+		if (event.getContainerId() == InventoryID.INV)
 		{
 			Rs2Inventory.storeInventoryItemsInMemory(event);
 		}
@@ -239,53 +256,59 @@ public class MicrobotPlugin extends Plugin
 		{
 			Rs2Equipment.storeEquipmentItemsInMemory(event);
 		}
+		else if (event.getContainerId() == InventoryID.BANK)
+		{
+			Rs2Bank.updateLocalBank(event);
+		}
+		else if (event.getContainerId() == InventoryID.HUNTSMANS_KIT)
+		{
+			Rs2HuntKit.updateLocalKit(event);
+		}
 		else if (Arrays.stream(getShopContainerIds()).anyMatch(sid -> Objects.equals(event.getContainerId(), sid))) {
 			Rs2Shop.storeShopItemsInMemory(event, event.getContainerId());
 		}
 	}
 
 	/**
-	 * Retrieves all container IDs from {@link net.runelite.api.gameval.InventoryID}
-	 * whose field names suggest they are shop-related.
+	 * Retrieves all currently open container IDs from {@link InventoryID}
+	 * and excludes specific container IDs.
 	 *
-	 * <p>This includes fields containing any of the following keywords
-	 * (case-insensitive): {@code "shop"}, {@code "store"}, {@code "merchant"},
-	 * {@code "bazaar"}, {@code "stall"}, {@code "trader"}, {@code "supplies"}, or {@code "seller"}.
-	 *
-	 * <p>The method reflects over the public static integer fields in the
-	 * {@code InventoryID} class and collects those whose names match
-	 * one or more of the defined keywords.
-	 *
-	 * @return an array of container IDs potentially associated with shop-like inventories
+	 * @return an array of open container IDs excluding the specified excluded IDs
 	 */
 	private int[] getShopContainerIds()
 	{
-		Field[] fields = net.runelite.api.gameval.InventoryID.class.getFields();
-		List<Integer> shopContainerIds = new ArrayList<>();
-		String[] keywords = { "shop", "store", "merchant", "bazaar", "stall", "trader", "supplies", "seller" };
+		Field[] fields = InventoryID.class.getFields();
+		List<Integer> openContainerIds = new ArrayList<>();
+		int[] excludedIds = { 90, 93, 94, 95 };
 
 		for (Field field : fields)
 		{
 			if (field.getType() != int.class)
 				continue;
 
-			String fieldName = field.getName().toLowerCase();
-
-			if (Arrays.stream(keywords).anyMatch(fieldName::contains))
+			try
 			{
-				try
-				{
-					int id = field.getInt(null);
-					shopContainerIds.add(id);
-				}
-				catch (IllegalAccessException e)
-				{
-					log.error("Failed to access field: {}", field.getName(), e);
+				int containerId = field.getInt(null);
+				ItemContainer container = Microbot.getClient().getItemContainer(containerId);
+				
+				if (container != null && container.getItems() != null && container.getItems().length > 0) {
+					boolean hasItems = Arrays.stream(container.getItems())
+						.anyMatch(item -> item != null && item.getId() != -1);
+						
+					if (hasItems && Arrays.stream(excludedIds).noneMatch(excludedId -> excludedId == containerId)) {
+						openContainerIds.add(containerId);
+					}
 				}
 			}
+			catch (IllegalAccessException e)
+            {
+                log.error("Failed to access field: {}", field.getName(), e);
+            }
 		}
-		return shopContainerIds.stream().mapToInt(Integer::intValue).toArray();
+		return openContainerIds.stream().mapToInt(Integer::intValue).toArray();
 	}
+
+
 
 	@Subscribe
 	public void onGameStateChanged(GameStateChanged gameStateChanged)
@@ -296,31 +319,55 @@ public class MicrobotPlugin extends Plugin
 		   // Region-based login detection logic
 		   final Client client = Microbot.getClient();
 		   if (client != null) {
-				@SuppressWarnings("deprecation")
-				int[] currentRegions = client.getMapRegions();
-				int[] lastRegions = Microbot.getLastKnownRegions();
-				boolean regionsChanged = (currentRegions != null && (lastRegions == null || !Arrays.equals(currentRegions, lastRegions)));
-				boolean wasLoggedIn = Microbot.loggedIn;								
+				EnumSet<WorldType> worldTypeProfile = normalizeWorldTypesForProfileComparison(client.getWorldType());
+				if (lastWorldTypeProfile != null && !lastWorldTypeProfile.equals(worldTypeProfile))
+				{
+					Rs2Bank.invalidateBankMirrorCache("world-type-profile-transition");
+				}
+				lastWorldTypeProfile = worldTypeProfile;
+				int[] currentRegions = client.getTopLevelWorldView().getMapRegions();
+				boolean wasLoggedIn = LoginManager.getLastKnownGameState() == GameState.LOGGED_IN;
 				if (!wasLoggedIn) {
-					Microbot.setLoginTime(Instant.now());
-					Rs2RunePouch.fullUpdate();		
-					Rs2CacheManager.registerEventHandlers();						
+					LoginManager.markLoggedIn();
+					Rs2RunePouch.fullUpdate();
 				}
 				if (currentRegions != null) {
 					Microbot.setLastKnownRegions(currentRegions.clone());
 				}
-				Microbot.loggedIn = true;
 		   }
 	   }
 	   if (gameStateChanged.getGameState() == GameState.HOPPING || gameStateChanged.getGameState() == GameState.LOGIN_SCREEN || gameStateChanged.getGameState() == GameState.CONNECTION_LOST)
 	   {
-		   // Clear all cache states when logging out through Rs2CacheManager		   		   
-		   //Rs2CacheManager.emptyCacheState(); // should not be nessary here, handled in ClientShutdown event, 
+		   // Clear all cache states when logging out through Rs2CacheManager
+		   //Rs2CacheManager.emptyCacheState(); // should not be nessary here, handled in ClientShutdown event,
 		   // and we also handle correct cache loading in onRuneScapeProfileChanged event
-		   Microbot.loggedIn = false;
-		   Rs2CacheManager.unregisterEventHandlers();
-		   Microbot.setLastKnownRegions(null);		   
+		   LoginManager.markLoggedOut();
+		   Microbot.setLastKnownRegions(null);
+		   Rs2LeaguesTransport.onLogout();
 	   }
+	   // update last known game state to track login/logout transitions
+	   LoginManager.setLastKnownGameState(gameStateChanged.getGameState());
+	}
+
+	private static EnumSet<WorldType> normalizeWorldTypesForProfileComparison(EnumSet<WorldType> rawTypes)
+	{
+		EnumSet<WorldType> normalized = rawTypes == null
+				? EnumSet.noneOf(WorldType.class)
+				: rawTypes.clone();
+		// Profile compare should ignore normal-world and combat-variant flags.
+		normalized.remove(WorldType.MEMBERS);
+		normalized.remove(WorldType.PVP);
+		normalized.remove(WorldType.BOUNTY);
+		normalized.remove(WorldType.SKILL_TOTAL);
+		normalized.remove(WorldType.HIGH_RISK);
+		normalized.remove(WorldType.LAST_MAN_STANDING);
+		return normalized;
+	}
+
+	@Subscribe
+	public void onVarClientIntChanged(VarClientIntChanged event)
+	{
+		Rs2Tab.onVarClientIntChanged(event);
 	}
 
 	@Subscribe
@@ -329,12 +376,19 @@ public class MicrobotPlugin extends Plugin
 		Rs2Player.handlePotionTimers(event);
 		Rs2Player.handleTeleblockTimer(event);
 		Rs2RunePouch.onVarbitChanged(event);
+		Rs2Death.onVarbitChanged(event);
 	}
 
 	@Subscribe
 	public void onAnimationChanged(AnimationChanged event)
 	{
 		Rs2Player.handleAnimationChanged(event);
+	}
+
+	@Subscribe
+	public void onActorDeath(ActorDeath event)
+	{
+		Rs2Death.handleActorDeath(event);
 	}
 
 	@Subscribe(priority = 999)
@@ -349,12 +403,14 @@ public class MicrobotPlugin extends Plugin
 		{
 			MenuEntry entry =
 				Microbot.getClient().getMenu().createMenuEntry(-1)
+                    .setItemId(0)
 					.setOption(Microbot.targetMenu.getOption())
 					.setTarget(Microbot.targetMenu.getTarget())
 					.setIdentifier(Microbot.targetMenu.getIdentifier())
 					.setType(Microbot.targetMenu.getType())
 					.setParam0(Microbot.targetMenu.getParam0())
 					.setParam1(Microbot.targetMenu.getParam1())
+                    .setWorldViewId(Microbot.targetMenu.getWorldViewId())
 					.setForceLeftClick(false);
 
 			if (Microbot.targetMenu.getItemId() > 0)
@@ -384,16 +440,52 @@ public class MicrobotPlugin extends Plugin
 	@Subscribe
 	private void onChatMessage(ChatMessage event)
 	{
-		if (event.getType() == ChatMessageType.ENGINE && event.getMessage().equalsIgnoreCase("I can't reach that!"))
+		if (event.getType() == ChatMessageType.ENGINE)
 		{
-			Microbot.cantReachTarget = true;
+			String msg = event.getMessage();
+			if (msg != null && msg.equalsIgnoreCase("I can't reach that!"))
+			{
+				Microbot.cantReachTarget = true;
+			}
 		}
-		if (event.getType() == ChatMessageType.GAMEMESSAGE && event.getMessage().toLowerCase().contains("you can't log into a non-members"))
+		if (event.getType() == ChatMessageType.GAMEMESSAGE)
 		{
-			Microbot.cantHopWorld = true;
+			String msg = event.getMessage();
+			if (msg != null && containsIgnoreCase(msg, "you can't log into a non-members"))
+			{
+				Microbot.cantHopWorld = true;
+			}
+
+			// Leagues: "haven't unlocked access to X area" -> blacklist last transport dest.
+			if (msg != null)
+			{
+				Rs2LeaguesTransport.onLockedRegionGameMessage(msg);
+			}
 		}
 		Microbot.getPouchScript().onChatMessage(event);
 		Rs2Gembag.onChatMessage(event);
+	}
+
+	private static boolean containsIgnoreCase(String haystack, String needle)
+	{
+		if (haystack == null || needle == null || needle.isEmpty())
+		{
+			return false;
+		}
+		int hLen = haystack.length();
+		int nLen = needle.length();
+		if (nLen > hLen)
+		{
+			return false;
+		}
+		for (int i = 0; i <= hLen - nLen; i++)
+		{
+			if (haystack.regionMatches(true, i, needle, 0, nLen))
+			{
+				return true;
+			}
+		}
+		return false;
 	}
 
 	@Subscribe
@@ -401,6 +493,21 @@ public class MicrobotPlugin extends Plugin
 	{
 		if (ev.getGroup().equals(MicrobotConfig.configGroup)) {
 			switch (ev.getKey()) {
+				case MicrobotConfig.keyEnableAutoRunOn:
+					Microbot.enableAutoRunOn = microbotConfig.enableAutoRunOn();
+					break;
+				case MicrobotConfig.keyUseStaminaPotsIfNeeded:
+					Microbot.useStaminaPotsIfNeeded = microbotConfig.useStaminaPotsIfNeeded();
+					break;
+				case MicrobotConfig.keyDisableInputYielding:
+					InputArbiter.setDisabled(microbotConfig.disableInputYielding());
+					break;
+				case MicrobotConfig.keyInputMotionThresholdPx:
+					InputArbiter.setMotionThresholdPx(microbotConfig.inputMotionThresholdPx());
+					break;
+				case MicrobotConfig.keyInputIdleResumeMs:
+					InputArbiter.setIdleResumeMs(microbotConfig.inputIdleResumeMs());
+					break;
 				case MicrobotConfig.keyEnableGameChatLogging:
 				case MicrobotConfig.keyGameChatLogPattern:
 				case MicrobotConfig.keyGameChatLogLevel:
@@ -448,6 +555,10 @@ public class MicrobotPlugin extends Plugin
 	public void onWidgetLoaded(WidgetLoaded event)
 	{
 		Rs2RunePouch.onWidgetLoaded(event);
+		if (event.getGroupId() == 12)
+		{
+			Rs2Bank.onBankWidgetLoaded();
+		}
 		
 		// Mark that widget layout has changed for cache invalidation
 		widgetLayoutChanged = true;
@@ -517,79 +628,23 @@ public class MicrobotPlugin extends Plugin
 
 	@Subscribe
 	public void onGameTick(GameTick event)
-	{		
-		// Cache loading is now handled properly during login/profile changes
-		// No need to call loadInitialCacheFromCurrentConfig on every tick
+	{
+		// Cheap identity check: a stale registration leaves the arbiter deaf with no other symptom.
+		CanvasInputListener.attach();
+
+		// Start Leagues teleport calibration ASAP after login (non-blocking; prompts for consent once).
+		Rs2LeaguesTransport.tickLeaguesCalibration();
 	}
 
 	@Subscribe(priority = 100)
 	private void onClientShutdown(ClientShutdown e)
 	{
-		// Save all caches through Rs2CacheManager
-		Rs2CacheManager.savePersistentCaches();
-		Rs2CacheManager.getInstance().close();
+
 	}
-	
-	/**
-	 * Initializes the cache system and registers all caches with the EventBus.
-	 * Cache loading from configuration will happen later during game events when the RS profile is available.
-	 */
-	private void initializeCacheSystem() {
-		try {
-			// Get the cache manager instance
-			Rs2CacheManager cacheManager = Rs2CacheManager.getInstance();
-			
-			// Set the EventBus for cache event handling (without loading caches yet)
-			Rs2CacheManager.setEventBus(eventBus);
-			
-		
-			// Keep deprecated EntityCache for backward compatibility (for now)
-			//Rs2EntityCache.getInstance();
-			
-			log.info("Cache system initialized successfully with specialized caches");
-			log.info("Cache persistence will be loaded when RS profile becomes available");
-			log.debug("Cache statistics: {}", cacheManager.getCacheStatistics());
-			
-		} catch (Exception e) {
-			log.error("Failed to initialize cache system: {}", e.getMessage(), e);
-		}
-	}
-	
-	/**
-	 * Shuts down the cache system and cleans up resources.
-	 */
-	private void shutdownCacheSystem() {
-		try {
-			Rs2CacheManager cacheManager = Rs2CacheManager.getInstance();
-			
-			log.debug("Final cache statistics before shutdown: {}", cacheManager.getCacheStatistics());
-			
-			// Close the cache manager and all caches
-			cacheManager.close();
-			
-			// Reset singleton instances for clean shutdown
-			Rs2CacheManager.resetInstance();
-			Rs2VarbitCache.resetInstance();
-			Rs2SkillCache.resetInstance();
-			Rs2QuestCache.resetInstance();
-			
-			// Reset specialized entity cache instances
-			Rs2NpcCache.resetInstance();
-			Rs2GroundItemCache.resetInstance();
-			Rs2ObjectCache.resetInstance();
-			
-			// Reset deprecated EntityCache
-			//Rs2EntityCache.resetInstance();
-			
-			log.info("Cache system shutdown completed");
-			
-		} catch (Exception e) {
-			log.error("Error during cache system shutdown: {}", e.getMessage(), e);
-		}
-	}
+
 	/**
 	 * Dynamically checks if any visible widget overlaps with the specified bounds
-	 * @param overlayBounds The bounds to check for widget overlap
+	 * @param overlayBoundsCanvas The bounds to check for widget overlap
 	 * @return true if any visible widget overlaps with the specified bounds
 	 */
 	public boolean hasWidgetOverlapWithBounds(Rectangle overlayBoundsCanvas) {
@@ -621,4 +676,16 @@ public class MicrobotPlugin extends Plugin
 
 		return result;
 	}
+
+    @Subscribe
+    public void onWorldViewLoaded(WorldViewLoaded event)
+    {
+        Microbot.getWorldViewIds().add(event.getWorldView().getId());
+    }
+
+    @Subscribe
+    public void onWorldViewUnloaded(WorldViewUnloaded event)
+    {
+        Microbot.getWorldViewIds().remove(event.getWorldView().getId());
+    }
 }

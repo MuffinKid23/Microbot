@@ -8,6 +8,7 @@ import net.runelite.api.coords.WorldPoint;
 import net.runelite.client.plugins.grounditems.GroundItem;
 import net.runelite.client.plugins.grounditems.GroundItemsPlugin;
 import net.runelite.client.plugins.microbot.Microbot;
+import net.runelite.client.plugins.microbot.util.camera.Rs2Camera;
 import net.runelite.client.plugins.microbot.util.inventory.Rs2Inventory;
 import net.runelite.client.plugins.microbot.util.math.Rs2Random;
 import net.runelite.client.plugins.microbot.util.menu.NewMenuEntry;
@@ -31,8 +32,11 @@ import static net.runelite.client.plugins.microbot.util.Global.sleepUntil;
  * Todo: rework this class to not be dependant on the grounditem plugin
  */
 @Slf4j
+@Deprecated(since = "2.1.0 - Use Rs2TileItemCache/Rs2TileItemQuery instead", forRemoval = true)
 public class Rs2GroundItem {
-    private static boolean runWhilePaused(BooleanSupplier booleanSupplier) {
+    private static final int DESPAWN_DELAY_THRESHOLD_TICKS = 150;
+
+    public static boolean runWhilePaused(BooleanSupplier booleanSupplier) {
         final boolean paused = Microbot.pauseAllScripts.getAndSet(true);
         final boolean success = booleanSupplier.getAsBoolean();
         if (!paused && !Microbot.pauseAllScripts.compareAndSet(true, false)) {
@@ -66,7 +70,7 @@ public class Rs2GroundItem {
             int param1;
             int identifier;
             String target;
-            MenuAction menuAction = MenuAction.CANCEL;
+            MenuAction menuAction;
             ItemComposition item;
 
             item = Microbot.getClientThread().runOnClientThreadOptional(() -> Microbot.getClient().getItemDefinition(groundItem.getId())).orElse(null);
@@ -87,45 +91,60 @@ public class Rs2GroundItem {
                 String groundAction = groundActions[i];
                 if (groundAction == null || !groundAction.equalsIgnoreCase(action)) continue;
                 index = i;
+                break;
             }
 
             if (Microbot.getClient().isWidgetSelected()) {
                 menuAction = MenuAction.WIDGET_TARGET_ON_GROUND_ITEM;
-            } else if (index == 0) {
-                menuAction = MenuAction.GROUND_ITEM_FIRST_OPTION;
-            } else if (index == 1) {
-                menuAction = MenuAction.GROUND_ITEM_SECOND_OPTION;
-            } else if (index == 2) {
-                menuAction = MenuAction.GROUND_ITEM_THIRD_OPTION;
-            } else if (index == 3) {
-                menuAction = MenuAction.GROUND_ITEM_FOURTH_OPTION;
-            } else if (index == 4) {
-                menuAction = MenuAction.GROUND_ITEM_FIFTH_OPTION;
-            }
-            LocalPoint localPoint1 = LocalPoint.fromWorld(Microbot.getClient(), groundItem.location);
-            if (localPoint1 != null) {
-                Polygon canvas = Perspective.getCanvasTilePoly(Microbot.getClient(), localPoint1);
-                if (canvas != null) {
-                    Microbot.doInvoke(new NewMenuEntry(action, param0, param1, menuAction.getId(), identifier, -1, target),
-                            canvas.getBounds());
-                }
             } else {
-                Microbot.doInvoke(new NewMenuEntry(action, param0, param1, menuAction.getId(), identifier, -1, target),
-                        new Rectangle(1, 1, Microbot.getClient().getCanvasWidth(), Microbot.getClient().getCanvasHeight()));
-
+                menuAction = groundItemMenuAction(index);
+                if (menuAction == null) {
+                    log.warn("Unable to interact with ground item '{}' using action '{}'; actions={}", groundItem.getName(), action, Arrays.toString(groundActions));
+                    return false;
+                }
             }
+            LocalPoint localPoint1 = localPoint;
+            if (!Rs2Camera.isTileOnScreen(localPoint1)) {
+                Rs2Camera.turnTo(localPoint1);
+            }
+            Polygon canvas = Perspective.getCanvasTilePoly(Microbot.getClient(), localPoint1);
+            Rectangle bounds = canvas == null
+                    ? new Rectangle(1, 1, Microbot.getClient().getCanvasWidth(), Microbot.getClient().getCanvasHeight())
+                    : canvas.getBounds();
+            int worldViewId = localPoint1.getWorldView();
+            Microbot.doInvoke(new NewMenuEntry()
+                            .option(action)
+                            .target(target)
+                            .identifier(identifier)
+                            .opcode(menuAction.getId())
+                            .param0(param0)
+                            .param1(param1)
+                            .itemId(-1)
+                            .worldViewId(worldViewId),
+                    bounds);
+            return true;
         } catch (Exception ex) {
-            Microbot.log(ex.getMessage());
-            ex.printStackTrace();
+            Microbot.logStackTrace("Rs2GroundItem", ex);
+            return false;
         }
-        return true;
+    }
+
+    private static MenuAction groundItemMenuAction(int index) {
+        switch (index) {
+            case 0: return MenuAction.GROUND_ITEM_FIRST_OPTION;
+            case 1: return MenuAction.GROUND_ITEM_SECOND_OPTION;
+            case 2: return MenuAction.GROUND_ITEM_THIRD_OPTION;
+            case 3: return MenuAction.GROUND_ITEM_FOURTH_OPTION;
+            case 4: return MenuAction.GROUND_ITEM_FIFTH_OPTION;
+            default: return null;
+        }
     }
 
     public static boolean interact(GroundItem groundItem) {
         return interact(new InteractModel(groundItem.getId(), groundItem.getLocation(), groundItem.getName()), "Take");
     }
 
-    private static int calculateDespawnTime(GroundItem groundItem) {
+    public static int calculateDespawnTime(GroundItem groundItem) {
         Instant spawnTime = groundItem.getSpawnTime();
         if (spawnTime == null) {
             return 0;
@@ -168,12 +187,12 @@ public class Rs2GroundItem {
     }
 
     public static RS2Item[] getAll(int range) {
-        return getAllFromWorldPoint(range, Microbot.getClient().getLocalPlayer().getWorldLocation());
+        return getAllFromWorldPoint(range, Rs2Player.getWorldLocation());
     }
 
     /**
      * Retrieves all RS2Item objects within a specified range of a WorldPoint, sorted by distance.
-     * 
+     *
      * @param range The radius in tiles to search around the given world point
      * @param worldPoint The center WorldPoint to search around
      * @return An array of RS2Item objects found within the specified range, sorted by proximity
@@ -226,18 +245,27 @@ public class Rs2GroundItem {
     }
 
     public static boolean lootItemBasedOnValue(int value, int range) {
-         final RS2Item rs2Item = Arrays.stream(Rs2GroundItem.getAll(range))
-                .filter(item -> hasLineOfSight(item.getTile()))
-                .filter(item -> {
-                    final long totalPrice = (long) Microbot.getClientThread().runOnClientThreadOptional(() ->
-                            Microbot.getItemManager().getItemPrice(item.getItem().getId()) * item.getTileItem().getQuantity()).orElse(0);
-                    return totalPrice >= value;
-                }).findFirst().orElse(null);
+        RS2Item[] items = Rs2GroundItem.getAll(range);
+        final long[] prices = Microbot.getClientThread().runOnClientThreadOptional(() -> {
+            long[] result = new long[items.length];
+            for (int i = 0; i < items.length; i++) {
+                result[i] = (long) Microbot.getItemManager().getItemPrice(items[i].getItem().getId()) * items[i].getTileItem().getQuantity();
+            }
+            return result;
+        }).orElse(new long[items.length]);
 
-         if (rs2Item == null) return false;
-         if (Rs2Inventory.isFull() && Rs2Player.eatAt(100)) Rs2Player.waitForAnimation();
-         if (!interact(rs2Item)) return false;
-         return Rs2Inventory.waitForInventoryChanges(5_000);
+        RS2Item rs2Item = null;
+        for (int i = 0; i < items.length; i++) {
+            if (hasLineOfSight(items[i].getTile()) && prices[i] >= value) {
+                rs2Item = items[i];
+                break;
+            }
+        }
+
+        if (rs2Item == null) return false;
+        if (Rs2Inventory.isFull() && Rs2Player.eatAt(100)) Rs2Player.waitForAnimation();
+        if (!interact(rs2Item)) return false;
+        return Rs2Inventory.waitForInventoryChanges(5_000);
     }
 
     /**
@@ -260,7 +288,7 @@ public class Rs2GroundItem {
         return groundItem != getGroundItems().get(groundItem.getLocation(), groundItem.getId());
     }
 
-    private static boolean coreLoot(GroundItem groundItem) {
+    public static boolean coreLoot(GroundItem groundItem) {
         int quantity = Math.min(groundItem.isStackable() ? 1 : groundItem.getQuantity(),
                 Rs2Inventory.emptySlotCount());
 
@@ -288,59 +316,124 @@ public class Rs2GroundItem {
     }
 
 
-    public static boolean lootItemBasedOnValue(LootingParameters params) {
-        final Predicate<GroundItem> filter = groundItem -> groundItem.getGePrice() > params.getMinValue() && (groundItem.getGePrice() / groundItem.getQuantity()) < params.getMaxValue() &&
-                groundItem.getLocation().distanceTo(Microbot.getClient().getLocalPlayer().getWorldLocation()) < params.getRange() &&
-                (!params.isAntiLureProtection() || (params.isAntiLureProtection() && groundItem.getOwnership() == OWNERSHIP_SELF));
 
-        List<GroundItem> groundItems = getGroundItems().values().stream()
-                .filter(filter)
+
+
+    private static Predicate<GroundItem> baseRangeAndOwnershipFilter(LootingParameters params) {
+        final WorldPoint me = Rs2Player.getWorldLocation();
+        if (me == null) return gi -> false;
+        final boolean anti = params.isAntiLureProtection();
+        return gi ->
+                gi.getLocation().distanceTo(me) < params.getRange() &&
+                        (!anti || gi.getOwnership() == OWNERSHIP_SELF);
+    }
+
+    private static boolean passesIgnoredNames(GroundItem gi, Set<String> ignoredLower) {
+        if (ignoredLower == null || ignoredLower.isEmpty()) return true;
+        final String name = gi.getName() == null ? "" : gi.getName().trim().toLowerCase();
+        for (String needle : ignoredLower) {
+            if (name.contains(needle)) return false;
+        }
+        return true;
+    }
+
+    private static boolean ensureSpaceFor(GroundItem gi, LootingParameters params) {
+        if (Rs2Inventory.emptySlotCount() > params.getMinInvSlots()) {
+            return true;
+        }
+
+        if (params.isEatFoodForSpace() && !canTakeGroundItem(gi) && !Rs2Inventory.getInventoryFood().isEmpty()) {
+            if (Rs2Player.eatAt(100)) {
+                Rs2Player.waitForAnimation();
+            }
+        }
+        return canTakeGroundItem(gi);
+    }
+
+    private static boolean lootWithFilter(
+            LootingParameters params,
+            Predicate<GroundItem> itemPredicate,
+            Set<String> ignoredLower
+    ) {
+        final Predicate<GroundItem> base = baseRangeAndOwnershipFilter(params);
+        final Predicate<GroundItem> combined = base.and(itemPredicate);
+
+        final List<GroundItem> groundItems = getGroundItems().values().stream()
+                .filter(combined)
                 .collect(Collectors.toList());
 
         if (groundItems.size() < params.getMinItems()) return false;
+
         if (params.isDelayedLooting()) {
-            // Get the ground item with the lowest despawn time
-            GroundItem item = groundItems.stream().min(Comparator.comparingInt(Rs2GroundItem::calculateDespawnTime)).orElse(null);
-            assert item != null;
-            if (calculateDespawnTime(item) > 150) return false;
+            final GroundItem soonest = groundItems.stream()
+                    .min(Comparator.comparingInt(Rs2GroundItem::calculateDespawnTime))
+                    .orElse(null);
+            if (soonest == null) return false;
+            if (calculateDespawnTime(soonest) > DESPAWN_DELAY_THRESHOLD_TICKS) return false;
         }
 
         return runWhilePaused(() -> {
-            for (GroundItem groundItem : groundItems) {
-                if (groundItem.getQuantity() < params.getMinItems()) continue;
-                if (params.getIgnoredNames() != null && Arrays.stream(params.getIgnoredNames()).anyMatch(name -> groundItem.getName().trim().toLowerCase().contains(name.trim().toLowerCase()))) continue;
-                if (Rs2Inventory.emptySlotCount() < params.getMinInvSlots()) return true;
-                coreLoot(groundItem);
+            for (GroundItem gi : groundItems) {
+                if (gi.getQuantity() < params.getMinQuantity()) continue;
+                if (!passesIgnoredNames(gi, ignoredLower)) continue;
+                if (!ensureSpaceFor(gi, params)) continue;
+                coreLoot(gi);
             }
-            return validateLoot(filter);
+            return validateLoot(combined);
         });
+    }
+
+    private static Set<String> toLowerTrimmedSet(String[] arr) {
+        if (arr == null || arr.length == 0) return Collections.emptySet();
+        Set<String> out = new HashSet<>(arr.length);
+        for (String s : arr) {
+            if (s != null) {
+                final String t = s.trim().toLowerCase();
+                if (!t.isEmpty()) out.add(t);
+            }
+        }
+        return out;
+    }
+
+
+    public static boolean lootItemBasedOnValue(LootingParameters params) {
+        Predicate<GroundItem> byValue = gi -> {
+            final int qty = Math.max(1, gi.getQuantity());
+            final long price = gi.getGePrice();
+            return price > params.getMinValue() && (price / qty) < params.getMaxValue();
+        };
+
+        final Set<String> ignoredLower = toLowerTrimmedSet(params.getIgnoredNames());
+        return lootWithFilter(params, byValue, ignoredLower);
     }
 
     public static boolean lootItemsBasedOnNames(LootingParameters params) {
-        final Predicate<GroundItem> filter = groundItem ->
-                groundItem.getLocation().distanceTo(Microbot.getClient().getLocalPlayer().getWorldLocation()) < params.getRange() &&
-                        (!params.isAntiLureProtection() || (params.isAntiLureProtection() && groundItem.getOwnership() == OWNERSHIP_SELF)) &&
-                        Arrays.stream(params.getNames()).anyMatch(name -> groundItem.getName().trim().toLowerCase().contains(name.trim().toLowerCase()));
-        List<GroundItem> groundItems = getGroundItems().values().stream()
-                .filter(filter)
-                .collect(Collectors.toList());
-        if (groundItems.size() < params.getMinItems()) return false;
-        if (params.isDelayedLooting()) {
-            // Get the ground item with the lowest despawn time
-            GroundItem item = groundItems.stream().min(Comparator.comparingInt(Rs2GroundItem::calculateDespawnTime)).orElse(null);
-            assert item != null;
-            if (calculateDespawnTime(item) > 150) return false;
-        }
+        final Set<String> needles = toLowerTrimmedSet(params.getNames());
+        if (needles.isEmpty()) return false;
 
-        return runWhilePaused(() -> {
-            for (GroundItem groundItem : groundItems) {
-                if (groundItem.getQuantity() < params.getMinQuantity()) continue;
-                if (Rs2Inventory.emptySlotCount() <= params.getMinInvSlots()) return true;
-                coreLoot(groundItem);
+        Predicate<GroundItem> byNames = gi -> {
+            final String n = gi.getName() == null ? "" : gi.getName().trim().toLowerCase();
+            for (String needle : needles) {
+                if (n.contains(needle)) return true;
             }
-            return validateLoot(filter);
-        });
+            return false;
+        };
+
+        return lootWithFilter(params, byNames, /*ignoredLower*/ null);
     }
+
+    public static boolean lootUntradables(LootingParameters params) {
+        Predicate<GroundItem> untradables = gi ->
+                !gi.isTradeable() && gi.getId() != ItemID.COINS_995;
+
+        return lootWithFilter(params, untradables, /*ignoredLower*/ null);
+    }
+
+    public static boolean lootCoins(LootingParameters params) {
+        Predicate<GroundItem> coins = gi -> gi.getId() == ItemID.COINS_995;
+        return lootWithFilter(params, coins, /*ignoredLower*/ null);
+    }
+
 
     /**
      * Loots items based on their location and item ID.
@@ -364,60 +457,6 @@ public class Rs2GroundItem {
         });
     }
 
-    // Loot untradables
-    public static boolean lootUntradables(LootingParameters params) {
-        final Predicate<GroundItem> filter = groundItem ->
-                groundItem.getLocation().distanceTo(Microbot.getClient().getLocalPlayer().getWorldLocation()) < params.getRange() &&
-                        (!params.isAntiLureProtection() || (params.isAntiLureProtection() && groundItem.getOwnership() == OWNERSHIP_SELF)) &&
-                        !groundItem.isTradeable() &&
-                        groundItem.getId() != ItemID.COINS_995;
-        List<GroundItem> groundItems = getGroundItems().values().stream()
-                .filter(filter)
-                .collect(Collectors.toList());
-        if (groundItems.size() < params.getMinItems()) return false;
-        if (params.isDelayedLooting()) {
-            // Get the ground item with the lowest despawn time
-            GroundItem item = groundItems.stream().min(Comparator.comparingInt(Rs2GroundItem::calculateDespawnTime)).orElse(null);
-            assert item != null;
-            if (calculateDespawnTime(item) > 150) return false;
-        }
-
-        return runWhilePaused(() -> {
-            for (GroundItem groundItem : groundItems) {
-                if (groundItem.getQuantity() < params.getMinQuantity()) continue;
-                if (Rs2Inventory.emptySlotCount() <= params.getMinInvSlots()) return true;
-                coreLoot(groundItem);
-            }
-            return validateLoot(filter);
-        });
-    }
-
-    // Loot coins
-    public static boolean lootCoins(LootingParameters params) {
-        final Predicate<GroundItem> filter = groundItem ->
-                groundItem.getLocation().distanceTo(Microbot.getClient().getLocalPlayer().getWorldLocation()) < params.getRange() &&
-                        (!params.isAntiLureProtection() || (params.isAntiLureProtection() && groundItem.getOwnership() == OWNERSHIP_SELF)) &&
-                        groundItem.getId() == ItemID.COINS_995;
-        List<GroundItem> groundItems = getGroundItems().values().stream()
-                .filter(filter)
-                .collect(Collectors.toList());
-        if (groundItems.size() < params.getMinItems()) return false;
-        if (params.isDelayedLooting()) {
-            // Get the ground item with the lowest despawn time
-            GroundItem item = groundItems.stream().min(Comparator.comparingInt(Rs2GroundItem::calculateDespawnTime)).orElse(null);
-            assert item != null;
-            if (calculateDespawnTime(item) > 150) return false;
-        }
-
-        return runWhilePaused(() -> {
-            for (GroundItem groundItem : groundItems) {
-                if (groundItem.getQuantity() < params.getMinQuantity()) continue;
-                if (Rs2Inventory.emptySlotCount() <= params.getMinInvSlots()) return true;
-                coreLoot(groundItem);
-            }
-            return validateLoot(filter);
-        });
-    }
 
 
     private static boolean hasLootableItems(Predicate<GroundItem> filter) {
@@ -429,11 +468,19 @@ public class Rs2GroundItem {
     }
 
     public static boolean isItemBasedOnValueOnGround(int value, int range) {
-        return Arrays.stream(Rs2GroundItem.getAll(range)).anyMatch(rs2Item -> {
-            final long totalPrice = (long) Microbot.getClientThread().runOnClientThreadOptional(() ->
-                    Microbot.getItemManager().getItemPrice(rs2Item.getItem().getId()) * rs2Item.getTileItem().getQuantity()).orElse(0);
-            return totalPrice >= value;
-        });
+        RS2Item[] items = Rs2GroundItem.getAll(range);
+        final long[] prices = Microbot.getClientThread().runOnClientThreadOptional(() -> {
+            long[] result = new long[items.length];
+            for (int i = 0; i < items.length; i++) {
+                result[i] = (long) Microbot.getItemManager().getItemPrice(items[i].getItem().getId()) * items[i].getTileItem().getQuantity();
+            }
+            return result;
+        }).orElse(new long[items.length]);
+
+        for (long price : prices) {
+            if (price >= value) return true;
+        }
+        return false;
     }
 
     @Deprecated(since = "1.4.6, use lootItemsBasedOnNames(LootingParameters params)", forRemoval = true)
@@ -445,7 +492,7 @@ public class Rs2GroundItem {
         for (RS2Item rs2Item : groundItems) {
             if (Rs2Inventory.isFull(rs2Item.getItem().getName())) continue;
             long totalPrice = (long) Microbot.getClientThread().runOnClientThreadOptional(() ->
-                    Microbot.getItemManager().getItemPrice(rs2Item.getItem().getId()) * rs2Item.getTileItem().getQuantity()).orElse(0);
+                    Microbot.getItemManager().getItemPrice(rs2Item.getItem().getId()) * rs2Item.getTileItem().getQuantity()).orElse(0L);
             if (totalPrice >= value) {
                 return interact(rs2Item);
             }
@@ -514,7 +561,7 @@ public class Rs2GroundItem {
     public static boolean hasLineOfSight(Tile tile) {
         if (tile == null) return false;
         return tile.getWorldLocation().toWorldArea()
-                .hasLineOfSightTo(Microbot.getClient().getTopLevelWorldView(), Microbot.getClient().getLocalPlayer().getWorldLocation().toWorldArea());
+                .hasLineOfSightTo(Microbot.getClient().getTopLevelWorldView(), Rs2Player.getWorldLocation().toWorldArea());
     }
 
     /**
@@ -538,5 +585,17 @@ public class Rs2GroundItem {
      */
     public static Table<WorldPoint, Integer, GroundItem> getGroundItems() {
         return GroundItemsPlugin.getCollectedGroundItems();
+    }
+
+    public static boolean canTakeGroundItem(GroundItem groundItem) {
+        int maxQuantity = groundItem.isStackable() ? 1 : groundItem.getQuantity();
+        int availableSlots = Rs2Inventory.emptySlotCount();
+        int quantity = Math.min(maxQuantity, availableSlots);
+
+        if (quantity == 0 && groundItem.isStackable()) {
+            return Rs2Inventory.hasItem(groundItem.getId());
+        }
+
+        return quantity > 0;
     }
 }

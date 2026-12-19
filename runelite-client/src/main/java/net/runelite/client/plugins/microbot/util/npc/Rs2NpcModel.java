@@ -2,13 +2,19 @@ package net.runelite.client.plugins.microbot.util.npc;
 
 import lombok.EqualsAndHashCode;
 import lombok.Getter;
+import net.runelite.api.HeadIcon;
 import net.runelite.api.NPC;
 import net.runelite.api.NPCComposition;
 import net.runelite.api.NpcOverrides;
 import net.runelite.api.coords.WorldPoint;
 import net.runelite.client.plugins.microbot.Microbot;
+import net.runelite.client.plugins.microbot.api.IEntity;
 import net.runelite.client.plugins.microbot.util.ActorModel;
+import org.apache.commons.lang3.NotImplementedException;
 import org.jetbrains.annotations.Nullable;
+
+import java.util.Arrays;
+import java.util.function.Predicate;
 
 @Getter
 @EqualsAndHashCode(callSuper = true) // Ensure equality checks include ActorModel fields
@@ -29,7 +35,8 @@ public class Rs2NpcModel extends ActorModel implements NPC
 		return runeliteNpc.getId();
 	}
 
-	@Override
+
+    @Override
 	public int getIndex()
 	{
 		return runeliteNpc.getIndex();
@@ -149,5 +156,41 @@ public class Rs2NpcModel extends ActorModel implements NPC
 		return (double) ratio / (double) scale * 100.0;
 	}
 
-	
+	public static Predicate<Rs2NpcModel> matches(boolean exact, String... names) {
+		return npc -> {
+			String npcName = npc.getName();
+			if (npcName == null) return false;
+			if (exact) npcName = npcName.toLowerCase();
+			final String name = npcName;
+			return exact ? Arrays.stream(names).anyMatch(name::equalsIgnoreCase) :
+					Arrays.stream(names).anyMatch(s -> name.contains(s.toLowerCase()));
+		};
+	}
+
+	/**
+	 * Gets the overhead prayer icon of the NPC, if any.
+	 * @return
+	 */
+	public HeadIcon getHeadIcon() {
+		if (runeliteNpc == null) {
+			return null;
+		}
+
+		if (runeliteNpc.getOverheadSpriteIds() == null) {
+			Microbot.log("Failed to find the correct overhead prayer.");
+			return null;
+		}
+
+		for (int i = 0; i < runeliteNpc.getOverheadSpriteIds().length; i++) {
+			int overheadSpriteId = runeliteNpc.getOverheadSpriteIds()[i];
+
+			if (overheadSpriteId == -1) continue;
+
+			return HeadIcon.values()[overheadSpriteId];
+		}
+
+		Microbot.log("Found overheadSpriteIds: " + Arrays.toString(runeliteNpc.getOverheadSpriteIds()) + " but failed to find valid overhead prayer.");
+
+		return null;
+	}
 }

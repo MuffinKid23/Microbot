@@ -360,6 +360,8 @@ public class CollisionMapDumper {
 
         ARDOUGNE_BASEMENT_CELL_DOOR_35795(35795),
 
+		BARROWS_BRICK_WALL(53256),
+		BURGH_DE_ROTT_FENCE(18411),
         BRIMHAVEN_DUNGEON_EXIT_20878(20878),
 
         CELL_DOOR_9562(9562),
@@ -503,6 +505,8 @@ public class CollisionMapDumper {
         MELZARS_MAZE_ORANGE_DOOR_2597(2597),
         MELZARS_MAZE_RED_DOOR_2596(2596),
         MELZARS_MAZE_YELLOW_DOOR_2598(2598),
+
+        MINING_GUILD_DOOR_30364(30364),
 
         // MEMBERS_GATE_1727(1727), // Taverley, Falador, Brimhaven, Wilderness, Edgeville Dungeon
         // MEMBERS_GATE_1728(1728), // Taverley, Falador, Brimhaven, Wilderness, Edgeville Dungeon
